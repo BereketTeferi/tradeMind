@@ -1,0 +1,356 @@
+// =============================================================================
+// TradeMind — Prisma Schema
+// Database: PostgreSQL (Neon serverless, Vercel-compatible)
+// =============================================================================
+//
+// Covered:
+//   - Phase 1: Auth (NextAuth + Credentials + bcrypt)
+//   - Phase 3: Dynamic Field Engine (CustomField, CustomFieldOption, Trade, TradeCustomValue)
+// Subsequent phases extend Trade (Phase 4), add Screenshot (Phase 5),
+// Dashboard (Phase 8), Import (Phase 10), Insight (Phase 11).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// =============================================================================
+// AUTH MODELS — NextAuth (Auth.js v5) + Credentials
+// =============================================================================
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  emailVerified DateTime?
+  name          String?
+  image         String?
+  passwordHash  String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts Account[]
+  sessions Session[]
+
+  // Phase 3 — Custom Fields & Trades
+  customFields CustomField[]
+  trades       Trade[]
+
+  // Phase 8 — Dashboard Builder
+  dashboards Dashboard[]
+
+  @@index([email])
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@index([userId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+}
+
+// =============================================================================
+// PHASE 3 — Dynamic Field Engine
+// =============================================================================
+//
+// Each user defines their own trade schema. The 7 supported field types cover
+// virtually every dimension a trader might want to track: text notes, numbers
+// (RR, position size), single/multi-select tags (setup, session), dates,
+// booleans (followed plan), and ratings (confidence 1–10).
+
+enum CustomFieldType {
+  TEXT
+  NUMBER
+  SELECT
+  MULTI_SELECT
+  DATE
+  BOOLEAN
+  RATING
+}
+
+model CustomField {
+  id          String          @id @default(cuid())
+  userId      String
+  name        String // e.g. "Setup", "Emotion"
+  key         String // machine-friendly slug: e.g. "setup", "emotion"
+  type        CustomFieldType
+  required    Boolean         @default(false)
+  order       Int             @default(0)
+  // Validation rules stored as JSON (e.g. { min: 0, max: 10 } for rating,
+  // { min: 0, max: 100 } for numbers, { maxLength: 500 } for text)
+  validation  Json?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  user    User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  options CustomFieldOption[]
+  values  TradeCustomValue[]
+
+  @@unique([userId, key]) // keys unique per user
+  @@index([userId, order])
+}
+
+model CustomFieldOption {
+  id      String @id @default(cuid())
+  fieldId String
+  label   String
+  value   String
+  order   Int    @default(0)
+
+  field CustomField @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+
+  @@unique([fieldId, value])
+  @@index([fieldId, order])
+}
+
+// =============================================================================
+// PHASE 3 — Trade (minimal schema; standard trade fields + P&L snapshot
+//                    added in Phase 4) + TradeCustomValue
+// =============================================================================
+//
+// TradeCustomValue stores the value for a (Trade, CustomField) pair.
+// We use a typed-column approach (one nullable column per primitive type)
+// which gives us strongly-typed SQL aggregations without JSON parsing
+// at query time — critical for the Phase 7 Analytics Engine.
+
+model Trade {
+  id     String @id @default(cuid())
+  userId String
+
+  // === Standard trade fields (Phase 4) ===
+  symbol     String
+  direction  Direction
+  quantity   Float    @default(1) // lot size / shares / contracts
+  entryPrice Float?
+  exitPrice  Float?
+  stopLoss   Float?
+  takeProfit Float?
+  openDate   DateTime
+  closeDate  DateTime?
+  notes      String?  @db.Text
+
+  // === Cached calculations (computed at save, indexed for fast filtering/sorting) ===
+  pnl        Float?  // long: (exit - entry) * qty | short: (entry - exit) * qty
+  riskReward Float?  // |target - entry| / |entry - stop|
+  duration   Int?    // minutes
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user   User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  values TradeCustomValue[]
+  screenshots Screenshot[]
+
+  @@index([userId, openDate])
+  @@index([userId, symbol])
+  @@index([userId, pnl])
+}
+
+enum Direction {
+  LONG
+  SHORT
+}
+
+// =============================================================================
+// PHASE 5 — Screenshot Management
+// =============================================================================
+//
+// Each trade can have multiple screenshots (entry, exit, additional).
+// We store the actual file in a storage provider (local FS in dev, S3 /
+// Vercel Blob in prod via the StorageProvider abstraction in src/lib/storage).
+//
+// `storageKey` is opaque — local provider uses public/uploads paths, S3
+// would use bucket keys. The DB doesn't care which.
+
+enum ScreenshotKind {
+  ENTRY
+  EXIT
+  OTHER
+}
+
+model Screenshot {
+  id            String   @id @default(cuid())
+  tradeId       String
+  kind          ScreenshotKind @default(OTHER)
+  originalName  String
+  mimeType      String
+  size          Int      // bytes after compression
+  originalSize  Int      // bytes before compression
+  width         Int?
+  height        Int?
+  storageKey    String   // opaque key in the storage provider
+  caption       String?
+  createdAt     DateTime @default(now())
+
+  trade Trade @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+
+  @@index([tradeId, kind])
+  @@index([tradeId, createdAt])
+}
+
+// =============================================================================
+// PHASE 8 — Dashboard Builder
+// =============================================================================
+//
+// Users can build their own dashboards. Each dashboard is an ordered list of
+// widgets (a widget can be a built-in KPI/chart, or a custom-field analytics
+// tile). Drag-drop reordering is supported via the `position` column.
+
+enum WidgetType {
+  // Built-in KPIs
+  NET_PROFIT
+  WIN_RATE
+  PROFIT_FACTOR
+  AVERAGE_RR
+  TOTAL_TRADES
+  CURRENT_STREAK
+  LARGEST_WIN
+  LARGEST_LOSS
+  // Built-in charts
+  EQUITY_CURVE
+  MONTHLY_PERFORMANCE
+  WIN_LOSS_PIE
+  TRADE_VOLUME
+  // Symbol analysis
+  SYMBOL_ANALYSIS
+  // Field analytics (requires fieldId in config)
+  FIELD_ANALYTICS
+  // Drawdown
+  DRAWDOWN
+}
+
+// =============================================================================
+// PHASE 10 — Broker Import
+// =============================================================================
+//
+// ImportBatch records each attempt (success or failure) so the user can
+// review their import history.
+
+enum ImportFormat {
+  CSV
+  MT4_HTML
+  MT5_HTML
+}
+
+enum ImportStatus {
+  PENDING
+  PREVIEWED
+  COMPLETED
+  FAILED
+}
+
+model ImportBatch {
+  id           String       @id @default(cuid())
+  userId       String
+  format       ImportFormat
+  status       ImportStatus @default(PENDING)
+  fileName     String
+  totalRows    Int          @default(0)
+  importedRows Int          @default(0)
+  skippedRows  Int          @default(0)
+  failedRows   Int          @default(0)
+  errors       Json?        // array of { row, error }
+  // The user's column mapping (e.g. "Ticket" -> "ticket")
+  mapping      Json?
+  createdAt    DateTime     @default(now())
+  completedAt  DateTime?
+
+  @@index([userId, createdAt])
+}
+
+model Dashboard {
+  id        String   @id @default(cuid())
+  userId    String
+  name      String
+  isDefault Boolean  @default(false)
+  order     Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user    User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  widgets DashboardWidget[]
+
+  @@index([userId, order])
+}
+
+model DashboardWidget {
+  id          String      @id @default(cuid())
+  dashboardId String
+  type        WidgetType
+  // Width in grid columns (1-12). Default 6 = half width.
+  width       Int         @default(6)
+  // Height tier — controls minimum height
+  height      String      @default("md") // "sm" | "md" | "lg"
+  // Config (e.g. { fieldId: "..." } for FIELD_ANALYTICS)
+  config      Json?
+  position    Int         @default(0)
+  createdAt   DateTime    @default(now())
+
+  dashboard Dashboard @relation(fields: [dashboardId], references: [id], onDelete: Cascade)
+
+  @@index([dashboardId, position])
+}
+
+model TradeCustomValue {
+  id     String @id @default(cuid())
+  tradeId String
+  fieldId String
+
+  // Typed value storage. Exactly one is populated based on field type.
+  textValue        String?
+  numberValue      Float?
+  dateValue        DateTime?
+  booleanValue     Boolean?
+  ratingValue      Int?
+  // Multi-select stored as array of option values
+  multiSelectValue String[]
+
+  trade Trade       @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  field CustomField @relation(fields: [fieldId], references: [id], onDelete: Cascade)
+
+  @@unique([tradeId, fieldId])
+  @@index([fieldId])
+  @@index([tradeId])
+
+  // Note: strong analytics queries will use these column-specific indexes
+  // via the Analytics Engine in Phase 7.
+  @@index([fieldId, numberValue])
+  @@index([fieldId, booleanValue])
+  @@index([fieldId, ratingValue])
+  @@index([fieldId, textValue])
+}
